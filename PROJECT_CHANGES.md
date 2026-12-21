@@ -474,3 +474,113 @@ clinic-specific was either generalised (config-driven) or left out.
    `SKIP_REPLIES_IN_MAIN_RUN=TRUE`.
 4. Dry-run the one-time helpers before any live run
    (`reconcileMailboxBounces(true)`, `applyVerificationCleanup(true)`).
+
+---
+
+## 12. Production private deployment (Dec 2026)
+
+The production private project extends the shared engine into a four-account
+outreach deployment with a local control panel and Google Chat operations.
+This section documents those newer modules and contracts; credentials, lead
+data, account email addresses, spreadsheet/script/deployment IDs and webhook
+URLs remain private. See [`README.md`](README.md) and
+[`OUTREACH.md`](OUTREACH.md) for the public reference.
+
+### 12.1 New and updated modules
+
+| File | Responsibility |
+| --- | --- |
+| `Outreach.js` | **New.** Deterministic classification/render/schedule layer and outreach API actions. Contains `OUTREACH_COL` (AP–BV), `OUTREACH_HEADERS`, editable `OUTREACH_TEMPLATES` (01 generic pointer, 02 generic paragraph, 03 collaborative, 04 branding/SEO B2B, 05 visibility short), `OUTREACH_NICHE_SENTENCES`, business-name cleanup, markdown-to-underlined-HTML renderer, timezone inference, recipient-local slot scheduling, state/alert helpers, daily digest and `testOutreachAcceptance()`. |
+| `Leads.js` | Canonical lead map expanded beyond A–AO: outreach block AP–BV added; `buildLeadFromRow()` returns all outreach fields; `updateLeadFields` allowlist includes outreach fields. |
+| `EmailEngine.js` | Outreach send path: preference-rank ordering, lazy `outreachPrepareForSend_()`, `outreachIsLeadDue_()` gate, prepared subject/plain/HTML send, `SendState` updates (`sent`/`failed`), daily-cap alert, daily digest hook, optional `personalEnsureSetup_()` bootstrap. Existing guards and 299s self-cap preserved. |
+| `Scheduling.js` | Account-wide IST schedule bypass when the outreach queue is enabled, so recipient-local gates in `Outreach.js` apply; per-lead Mon–Sat 09:30–17:30 local window enforced in `outreachIsLeadDue_()`. |
+| `Replies.js` | Reply detection sets outreach `SendState=replied`; existing immediate `notifyReplyDetected_` chat alert includes approach/niche; positive-reply handoff supported. |
+| `ReplyAI.js` | Optional Typesafe/Jev positive-reply triage (`POSITIVE_REPLY_MODE` off/draft/auto) with `outreachAlertHumanReview_()` for pricing/legal/unclear replies. |
+| `Bounces.js` | Bounce handling updates outreach `SendState=bounced`; grouped bounce summary and bounce-rate warning chat alerts. |
+| `Unsubscribe.js` | Existing HMAC-signed per-lead one-click unsubscribe; updates outreach `SendState=unsubscribed` and sends immediate chat alert. |
+| `Validation.js` | Quota breaker calls `outreachAlertQuotaBreaker_()`; daily count includes `MANUAL_SEND`. |
+| `Api.js` | Adds `outreach.import`, `outreach.prepare`, `outreach.status` actions; existing `config.get/save`, `leads.list/update`, `send.lead`, `tools.info`, etc. serve the control panel. |
+| `Approvals.js` | Review/approval queue data layer used by HITL projects. |
+| `HitlSetup.js` | Sheet/tab setup for HITL approval workflows. |
+| `IndiaSetup.js` | Campaign setup and trigger installation (`runAutomation` every 30 min, `checkReplies` every 5 min). |
+| `IndiaTemplates2026.js` | India campaign service templates and setup helpers. |
+| `IndiaSeed.js` | Seed loader consumed by `setupIndiaCampaign()`; real lead seeds are kept out of git. |
+| `Personalization.js`, `Personalizer.gs` | Website fetch/audit and AI personalization support used by the private deployment. |
+| `Unsubscribe.js` | Web app endpoint + RFC 8058 one-click handler; HMAC secret in Script Properties (`UNSUB_TOKEN_SECRET`). |
+| `app/` | Local control panel proxy/server and browser UI (config, previews, approvals, outreach status). `app/config.local.json` is ignored. |
+
+### 12.2 Outreach data contract (Leads A–BV)
+
+- A–AO are unchanged from the legacy/hardened lead layout (including website,
+  verification, city, segment, source and sender fields).
+- AP–BV append the outreach layer: rank/score, cleaned business name, niche,
+  approach, template id, classification reason, rendered subject/plain/HTML,
+  scheduled recipient-local/IST timestamps, `SendState`, manual overrides,
+  timezone/source, source metadata, outreach error and prepared timestamp.
+- `SendState` values: `preview`, `scheduled`, `sent`, `bounced`, `replied`,
+  `unsubscribed`, `suppressed`, `failed`. `scheduled` is never treated as sent.
+
+### 12.3 Outreach automation behaviour
+
+- Classification order: manual override → collaborative marketing (template
+  03, no Buy 1 Get 1) → branding/SEO niche B2B (template 04) → visibility short
+  (template 05, requires rating/reviews/gaps/city facts) → generic sales
+  (template 01 pointer or 02 paragraph by `Service`).
+- All templates use exact subject `Where {{BusinessShortName}} is missing out`
+  and include portfolio, WhatsApp, `Book a call` (Calendly), sender signature
+  and the per-lead signed unsubscribe link.
+- Spintax is deterministic from sender/account + Lead ID + email; markdown links
+  render as underlined HTML anchors; placeholders/required links/hard-fail
+  checks run before queueing.
+- Timezone inference is conservative (country → city → phone country code →
+  ccTLD); unknown timezones are held as `preview` with an `OutreachError`.
+- Slot assignment is per recipient-local working day (Mon–Sat 09:30–17:30)
+  with `OUTREACH_SLOT_MINUTES` (8) spacing, per-account offset and rank order;
+  60 slots fit one local day. `OUTREACH_START_DATE` accepts sheet date cells
+  and ISO strings and gates sends to the configured recipient-local start date.
+- Daily cap reference profile: 60/account/day across four accounts (240/day
+  total), 8/hour, 4/run, follow-ups disabled (`FOLLOWUP_COUNT=0`), automated
+  mode once verification passes. Daily cap counts all sends including manual
+  sends (`MANUAL_SEND`) and follow-ups.
+
+### 12.4 Operational alerts and digest
+
+Google Chat webhook (`CHAT_WEBHOOK_URL` script property) alerts for:
+
+- every detected reply (existing `notifyReplyDetected_`, with approach/niche)
+- human-review positive replies (`outreachAlertHumanReview_`)
+- unsubscribes (`outreachAlertUnsubscribe_`)
+- quota breaker trips (`outreachAlertQuotaBreaker_`, once/day)
+- render failures (`outreachAlertRenderFailure_`, per lead + prepare summary)
+- unknown timezone/prepare flags (summary)
+- daily cap reached (`outreachAlertCapReached_`, once/day)
+- grouped bounce scan results + bounce-rate warning (hard ≥3 or >5% after ≥20 sends)
+- daily digest once per IST day after `OUTREACH_DIGEST_HOUR` (sent/cap,
+  bounces, replies, unsubscribes, send failures and queue states)
+
+All alerts include sender/account context and use Script Property dedupe keys
+where appropriate.
+
+### 12.5 Control-panel API additions
+
+- `outreach.import` — bulk-write outreach metadata for existing leads by email
+  or Lead ID.
+- `outreach.prepare` — classify, render, timezone-gate and schedule all `NEW`
+  leads (optional `force:true` re-render); writes AP–BV.
+- `outreach.status` — `SendState` counts and up to 10 rendered samples.
+
+### 12.6 Verification and deployment notes
+
+- Local verification: `node --check` all modified JS; Node harness confirms 33
+  outreach header/column alignment, 370/370 selected leads render with zero
+  errors, sample classifications, deterministic output, underlined HTML links,
+  four unknown-timezone holds and slot distribution (60 day 1 / 40 day 2 for
+  100 leads).
+- Apps Script editor acceptance: `testOutreachAcceptance()` covers all five
+  templates, exact subject, shared links, per-lead unsubscribe, deterministic
+  re-render, no leftover placeholders and underlined links.
+- Deployment: push code with clasp, run `outreach.import` then
+  `outreach.prepare` (or `force:true`), inspect `outreach.status` and previews,
+  keep `AUTOMATION_ENABLED=FALSE` until verification passes, then enable for
+  the go-live date. `clasp redeploy` is avoided; update the existing web app
+  deployment so `/exec` URLs and signed unsubscribe links remain valid.
